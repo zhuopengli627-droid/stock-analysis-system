@@ -31,6 +31,7 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Time,
     Integer,
     ForeignKey,
     Index,
@@ -66,7 +67,20 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
+PORTFOLIO_EVIDENCE_SCHEMA_VERSION = "2026-11-24-portfolio-evidence-v1"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
+
+PORTFOLIO_VERIFICATION_STATUSES = (
+    "USER_CONFIRMED",
+    "HISTORICAL_RECORD",
+    "BROKER_VERIFIED",
+    "ESTIMATED",
+    "CONFLICTED",
+    "MISSING",
+)
+_PORTFOLIO_VERIFICATION_STATUS_SQL = ", ".join(
+    f"'{status}'" for status in PORTFOLIO_VERIFICATION_STATUSES
+)
 
 # SQLAlchemy ORM 基类
 Base = declarative_base()
@@ -815,6 +829,176 @@ class PortfolioReviewVerification(Base):
     )
 
 
+class PortfolioAccountProfile(Base):
+    """Optional broker metadata kept outside the legacy account row."""
+
+    __tablename__ = 'portfolio_account_profiles'
+
+    account_id = Column(Integer, ForeignKey('portfolio_accounts.id'), primary_key=True)
+    account_type = Column(String(24))
+    source = Column(String(64), nullable=False, default='manual')
+    verification_status = Column(String(24), nullable=False, default='MISSING', index=True)
+    notes = Column(Text)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        CheckConstraint(
+            f"verification_status IN ({_PORTFOLIO_VERIFICATION_STATUS_SQL})",
+            name='ck_portfolio_account_profile_verification_status',
+        ),
+    )
+
+
+class PortfolioInstrument(Base):
+    """Canonical security identity; exchange and symbol form the stable key."""
+
+    __tablename__ = 'portfolio_instruments'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    symbol = Column(String(32), nullable=False, index=True)
+    exchange = Column(String(16), nullable=False, index=True)
+    name = Column(String(128), nullable=False)
+    asset_type = Column(String(24), nullable=False)
+    currency = Column(String(8), nullable=False, default='CNY')
+    status = Column(String(24), nullable=False, default='active', index=True)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('exchange', 'symbol', name='uix_portfolio_instrument_exchange_symbol'),
+    )
+
+
+class PortfolioImportBatch(Base):
+    """One local broker file import attempt with immutable file provenance."""
+
+    __tablename__ = 'portfolio_import_batches'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey('portfolio_accounts.id'), nullable=False, index=True)
+    broker = Column(String(64), nullable=False, index=True)
+    import_type = Column(String(24), nullable=False, index=True)
+    original_filename = Column(String(255), nullable=False)
+    file_sha256 = Column(String(64), nullable=False, index=True)
+    storage_path = Column(String(512), nullable=False)
+    source = Column(String(64), nullable=False, default='broker_file')
+    status = Column(String(24), nullable=False, default='uploaded', index=True)
+    mapping_json = Column(Text)
+    validation_summary_json = Column(Text)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            'account_id',
+            'broker',
+            'file_sha256',
+            'import_type',
+            name='uix_portfolio_import_batch_file',
+        ),
+    )
+
+
+class PortfolioImportRow(Base):
+    """Raw and normalized representation of one broker file row."""
+
+    __tablename__ = 'portfolio_import_rows'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(Integer, ForeignKey('portfolio_import_batches.id'), nullable=False, index=True)
+    row_number = Column(Integer, nullable=False)
+    row_fingerprint = Column(String(64), nullable=False, index=True)
+    raw_row_json = Column(Text, nullable=False)
+    normalized_json = Column(Text)
+    verification_status = Column(String(24), nullable=False, default='MISSING', index=True)
+    validation_errors_json = Column(Text)
+    imported_trade_id = Column(Integer, ForeignKey('portfolio_trades.id'), index=True)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+
+    __table_args__ = (
+        UniqueConstraint('batch_id', 'row_number', name='uix_portfolio_import_row_number'),
+        CheckConstraint(
+            f"verification_status IN ({_PORTFOLIO_VERIFICATION_STATUS_SQL})",
+            name='ck_portfolio_import_row_verification_status',
+        ),
+    )
+
+
+class PortfolioTradeDetail(Base):
+    """Auditable broker fields for a legacy ledger trade.
+
+    Fee components intentionally remain nullable: missing broker data is not zero.
+    """
+
+    __tablename__ = 'portfolio_trade_details'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_id = Column(Integer, ForeignKey('portfolio_trades.id'), nullable=False, unique=True, index=True)
+    instrument_id = Column(Integer, ForeignKey('portfolio_instruments.id'), index=True)
+    trade_time = Column(Time)
+    gross_amount = Column(Float)
+    commission = Column(Float)
+    stamp_duty = Column(Float)
+    transfer_fee = Column(Float)
+    other_fee = Column(Float)
+    net_cash_flow = Column(Float)
+    broker_trade_id = Column(String(128), index=True)
+    source = Column(String(64), nullable=False, default='manual')
+    verification_status = Column(String(24), nullable=False, default='MISSING', index=True)
+    fees_complete = Column(Boolean, nullable=False, default=False)
+    import_batch_id = Column(Integer, ForeignKey('portfolio_import_batches.id'), index=True)
+    import_row_id = Column(Integer, ForeignKey('portfolio_import_rows.id'), index=True)
+    notes = Column(Text)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        CheckConstraint(
+            f"verification_status IN ({_PORTFOLIO_VERIFICATION_STATUS_SQL})",
+            name='ck_portfolio_trade_detail_verification_status',
+        ),
+    )
+
+
+class PortfolioPositionSnapshotEvidence(Base):
+    """Broker or user supplied position evidence, independent from trade replay."""
+
+    __tablename__ = 'portfolio_position_snapshot_evidence'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    snapshot_date = Column(Date, nullable=False, index=True)
+    account_id = Column(Integer, ForeignKey('portfolio_accounts.id'), nullable=False, index=True)
+    instrument_id = Column(Integer, ForeignKey('portfolio_instruments.id'), index=True)
+    raw_symbol = Column(String(64))
+    raw_name = Column(String(128))
+    quantity = Column(Float)
+    available_quantity = Column(Float)
+    broker_cost_price = Column(Float)
+    broker_cost_amount = Column(Float)
+    market_price = Column(Float)
+    market_value = Column(Float)
+    unrealized_pnl = Column(Float)
+    source = Column(String(64), nullable=False)
+    verification_status = Column(String(24), nullable=False, index=True)
+    import_batch_id = Column(Integer, ForeignKey('portfolio_import_batches.id'), index=True)
+    import_row_id = Column(Integer, ForeignKey('portfolio_import_rows.id'), index=True)
+    notes = Column(Text)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+
+    __table_args__ = (
+        Index(
+            'ix_portfolio_position_snapshot_evidence_account_date',
+            'account_id',
+            'snapshot_date',
+        ),
+        CheckConstraint(
+            f"verification_status IN ({_PORTFOLIO_VERIFICATION_STATUS_SQL})",
+            name='ck_portfolio_position_snapshot_evidence_verification_status',
+        ),
+    )
+
+
 class ConversationMessage(Base):
     """
     Agent 对话历史记录表
@@ -1544,11 +1728,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             # 创建所有表
             Base.metadata.create_all(self._engine)
+            self._ensure_portfolio_evidence_schema()
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
+            self._ensure_schema_migration_record(
+                version=PORTFOLIO_EVIDENCE_SCHEMA_VERSION,
+                description="Add portfolio evidence, instrument and import provenance tables",
+            )
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
 
@@ -1602,6 +1791,22 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             raise
         finally:
             session.close()
+
+    def _ensure_portfolio_evidence_schema(self) -> None:
+        """Keep the additive evidence tables compatible with early local builds."""
+        if not self._is_sqlite_engine:
+            return
+
+        table_name = PortfolioPositionSnapshotEvidence.__tablename__
+        existing = {
+            column["name"] for column in inspect(self._engine).get_columns(table_name)
+        }
+        if "broker_cost_amount" in existing:
+            return
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN broker_cost_amount FLOAT"
+            )
 
     def _ensure_chat_session_schema(self) -> None:
         """Additive Chat state migration; old writers may omit every new column."""

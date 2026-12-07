@@ -399,12 +399,20 @@ export interface PortfolioCorporateActionListResponse {
 
 export interface PortfolioImportTradeItem {
   tradeDate: string;
+  tradeTime?: string | null;
   symbol: string;
   side: PortfolioSide;
   quantity: number;
   price: number;
   fee: number;
   tax: number;
+  grossAmount?: number | null;
+  commission?: number | null;
+  stampDuty?: number | null;
+  transferFee?: number | null;
+  otherFee?: number | null;
+  netCashFlow?: number | null;
+  feesComplete?: boolean;
   tradeUid?: string | null;
   dedupHash: string;
   currency?: string | null;
@@ -460,6 +468,9 @@ export interface PortfolioReviewVerificationListResponse {
 
 export interface PortfolioImportParseResponse {
   broker: string;
+  headers?: string[];
+  fieldMapping?: Record<string, string>;
+  missingRequiredFields?: string[];
   recordCount: number;
   skippedCount: number;
   errorCount: number;
@@ -474,6 +485,9 @@ export interface PortfolioImportCommitResponse {
   duplicateCount: number;
   failedCount: number;
   dryRun: boolean;
+  batchId?: number | null;
+  fileSha256?: string | null;
+  batchReused?: boolean;
   errors: string[];
 }
 

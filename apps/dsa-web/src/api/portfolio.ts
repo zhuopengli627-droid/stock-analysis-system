@@ -391,9 +391,16 @@ export const portfolioApi = {
     return toCamelCase<PortfolioImportBrokerListResponse>(response.data);
   },
 
-  async parseCsvImport(broker: string, file: File): Promise<PortfolioImportParseResponse> {
+  async parseCsvImport(
+    broker: string,
+    file: File,
+    fieldMapping?: Record<string, string>,
+  ): Promise<PortfolioImportParseResponse> {
     const formData = new FormData();
     formData.append('broker', broker);
+    if (fieldMapping && Object.keys(fieldMapping).length > 0) {
+      formData.append('mapping_json', JSON.stringify(fieldMapping));
+    }
     formData.append('file', file);
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/portfolio/imports/csv/parse', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -406,11 +413,15 @@ export const portfolioApi = {
     broker: string,
     file: File,
     dryRun = false,
+    fieldMapping?: Record<string, string>,
   ): Promise<PortfolioImportCommitResponse> {
     const formData = new FormData();
     formData.append('account_id', String(accountId));
     formData.append('broker', broker);
     formData.append('dry_run', dryRun ? 'true' : 'false');
+    if (fieldMapping && Object.keys(fieldMapping).length > 0) {
+      formData.append('mapping_json', JSON.stringify(fieldMapping));
+    }
     formData.append('file', file);
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/portfolio/imports/csv/commit', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },

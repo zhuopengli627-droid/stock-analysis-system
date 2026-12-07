@@ -130,4 +130,46 @@ describe('portfolioApi.getPositionDiagnosis', () => {
     expect(listed.summary.sampleSufficient).toBe(false);
     expect(listed.summary.performance.winRatePct).toBe(50);
   });
+
+  it('sends manual broker field mappings with import previews and commits', async () => {
+    post.mockResolvedValueOnce({
+      data: {
+        broker: 'northeast',
+        headers: ['交易日', '股票'],
+        field_mapping: { trade_date: '交易日', symbol: '股票' },
+        missing_required_fields: ['side', 'quantity', 'price'],
+        record_count: 0,
+        skipped_count: 1,
+        error_count: 1,
+        records: [],
+        errors: [],
+      },
+    });
+    post.mockResolvedValueOnce({
+      data: {
+        account_id: 1,
+        record_count: 1,
+        inserted_count: 1,
+        duplicate_count: 0,
+        failed_count: 0,
+        dry_run: false,
+        batch_id: 8,
+        file_sha256: 'abc',
+        batch_reused: false,
+        errors: [],
+      },
+    });
+    const file = new File(['交易日,股票'], '东北证券.csv', { type: 'text/csv' });
+    const mapping = { trade_date: '交易日', symbol: '股票' };
+
+    const preview = await portfolioApi.parseCsvImport('northeast', file, mapping);
+    await portfolioApi.commitCsvImport(1, 'northeast', file, false, mapping);
+
+    const previewBody = post.mock.calls[0][1] as FormData;
+    const commitBody = post.mock.calls[1][1] as FormData;
+    expect(previewBody.get('mapping_json')).toBe(JSON.stringify(mapping));
+    expect(commitBody.get('mapping_json')).toBe(JSON.stringify(mapping));
+    expect(commitBody.get('account_id')).toBe('1');
+    expect(preview.missingRequiredFields).toEqual(['side', 'quantity', 'price']);
+  });
 });

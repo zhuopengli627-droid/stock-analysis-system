@@ -306,10 +306,16 @@ class PortfolioService:
         )
         if account is not None:
             journals = self.repo.list_trade_journals_for_account(account_id)
-            try:
-                performance = self._build_trade_performance(account=account, journals=journals)
-            except (PortfolioOversellError, ValueError) as exc:
-                performance = self._empty_trade_performance(reason=str(exc), data_quality="invalid_ledger")
+            if self.repo.has_incomplete_imported_trade_fees(account_id=account_id, as_of=date.today()):
+                performance = self._empty_trade_performance(
+                    reason="Imported trades contain unknown fee components; precise realized performance is unavailable.",
+                    data_quality="partial",
+                )
+            else:
+                try:
+                    performance = self._build_trade_performance(account=account, journals=journals)
+                except (PortfolioOversellError, ValueError) as exc:
+                    performance = self._empty_trade_performance(reason=str(exc), data_quality="invalid_ledger")
         realized_count = int(performance["realized_trade_count"])
         return {
             "items": [self._trade_journal_row_to_dict(row) for row in rows],
@@ -513,6 +519,7 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        trade_detail: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         side_norm = (side or "").strip().lower()
         if side_norm not in VALID_SIDES:
@@ -563,6 +570,20 @@ class PortfolioService:
                     note=(note or "").strip() or None,
                     dedup_hash=dedup_hash_norm,
                 )
+                if trade_detail:
+                    detail_fields = dict(trade_detail)
+                    import_row_id = detail_fields.get("import_row_id")
+                    self.repo.add_trade_detail_in_session(
+                        session=session,
+                        trade_id=int(row.id),
+                        fields=detail_fields,
+                    )
+                    if import_row_id is not None:
+                        self.repo.mark_import_row_imported_in_session(
+                            session=session,
+                            import_row_id=int(import_row_id),
+                            trade_id=int(row.id),
+                        )
                 return {"id": int(row.id)}
         except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
             raise PortfolioConflictError(str(exc)) from exc
@@ -1283,6 +1304,14 @@ class PortfolioService:
         limitations = _merge_portfolio_limitations(
             _portfolio_limitations_for_market(account.market),
             position_limitations,
+            (
+                ["imported_trade_fees_incomplete"]
+                if self.repo.has_incomplete_imported_trade_fees(
+                    account_id=int(account.id),
+                    as_of=as_of_date,
+                )
+                else []
+            ),
         )
 
         account_payload = {

@@ -2494,4 +2494,50 @@ describe('PortfolioPage FX refresh', () => {
     await waitFor(() => expect(screen.queryByText('Main (#1)')).not.toBeInTheDocument());
     expect(screen.getByRole('option', { name: 'Alt (#2)' })).toBeInTheDocument();
   });
+
+  it('previews Northeast broker field mappings and normalized trades before commit', async () => {
+    listImportBrokers.mockResolvedValue({
+      brokers: [{ broker: 'northeast', aliases: ['东北证券'], displayName: '东北证券' }],
+    });
+    parseCsvImport.mockResolvedValue({
+      broker: 'northeast',
+      headers: ['交易日', '股票', '方向', '股数', '成交单价'],
+      fieldMapping: {
+        trade_date: '交易日',
+        symbol: '股票',
+        side: '方向',
+        quantity: '股数',
+        price: '成交单价',
+      },
+      missingRequiredFields: [],
+      recordCount: 1,
+      skippedCount: 0,
+      errorCount: 0,
+      records: [{
+        tradeDate: '2026-11-18',
+        symbol: '688347',
+        side: 'buy',
+        quantity: 600,
+        price: 180.95,
+        fee: 0,
+        tax: 0,
+        feesComplete: false,
+        dedupHash: 'hash-1',
+      }],
+      errors: [],
+    });
+
+    const { container } = render(<PortfolioPage />);
+    await waitForInitialLoad();
+    const file = new File(['交易日,股票,方向,股数,成交单价'], '东北证券.csv', { type: 'text/csv' });
+    const fileInput = container.querySelector('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    fireEvent.change(fileInput as HTMLInputElement, { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('button', { name: '解析文件' }));
+
+    expect(await screen.findByText('字段映射预览')).toBeInTheDocument();
+    expect(screen.getByLabelText('成交日期 *')).toHaveValue('交易日');
+    expect(screen.getByText('费用待核验')).toBeInTheDocument();
+    expect(parseCsvImport).toHaveBeenCalledWith('northeast', file, {});
+  });
 });

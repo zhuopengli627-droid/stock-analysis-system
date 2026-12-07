@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from src.services.decision_signal_service import DecisionSignalService
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
-from src.storage import DatabaseManager
+from src.storage import DatabaseManager, PortfolioImportBatch, PortfolioTradeDetail
 
 
 def _reset_auth_globals() -> None:
@@ -229,8 +230,118 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("huatai", broker_map)
         self.assertIn("citic", broker_map)
         self.assertIn("cmb", broker_map)
+        self.assertIn("northeast", broker_map)
+        self.assertIn("东北证券", broker_map["northeast"]["aliases"])
         self.assertIn("zhongxin", broker_map["citic"]["aliases"])
         self.assertIn("zhaoshang", broker_map["cmb"]["aliases"])
+
+    def test_northeast_import_detects_mapping_and_fee_components(self) -> None:
+        csv_text = (
+            "发生日期,成交时间,证券代码,业务名称,成交股数,成交价格,合同编号,佣金,印花税,过户费,其他费用\n"
+            "2026-11-18,10:15:01,688347,证券买入,600,180.95,DB-001,5,0,0.2,0.1\n"
+        )
+        parsed = self.import_service.parse_trade_file(
+            broker="东北证券",
+            content=csv_text.encode("utf-8"),
+            filename="东北证券成交.csv",
+        )
+
+        self.assertEqual(parsed["broker"], "northeast")
+        self.assertEqual(parsed["missing_required_fields"], [])
+        self.assertEqual(parsed["field_mapping"]["trade_uid"], "合同编号")
+        record = parsed["records"][0]
+        self.assertEqual(record["symbol"], "688347")
+        self.assertEqual(record["side"], "buy")
+        self.assertEqual(record["trade_time"], "10:15:01")
+        self.assertAlmostEqual(record["fee"], 5.3)
+        self.assertEqual(record["tax"], 0.0)
+        self.assertTrue(record["fees_complete"])
+
+    def test_import_manual_mapping_resolves_unknown_headers(self) -> None:
+        csv_text = (
+            "交易日,股票,方向,股数,成交单价,编号\n"
+            "2026-11-19,688347,买入,200,196.00,DB-002\n"
+        )
+        initial = self.import_service.parse_trade_file(
+            broker="northeast",
+            content=csv_text.encode("utf-8"),
+            filename="custom.csv",
+        )
+        self.assertEqual(initial["record_count"], 0)
+        self.assertEqual(
+            initial["missing_required_fields"],
+            ["trade_date", "symbol", "side", "quantity", "price"],
+        )
+
+        parsed = self.import_service.parse_trade_file(
+            broker="northeast",
+            content=csv_text.encode("utf-8"),
+            filename="custom.csv",
+            column_mapping={
+                "trade_date": "交易日",
+                "symbol": "股票",
+                "side": "方向",
+                "quantity": "股数",
+                "price": "成交单价",
+                "trade_uid": "编号",
+            },
+        )
+        self.assertEqual(parsed["missing_required_fields"], [])
+        self.assertEqual(parsed["record_count"], 1)
+        self.assertEqual(parsed["records"][0]["trade_uid"], "DB-002")
+
+    def test_commit_trade_file_preserves_batch_rows_and_unknown_fees(self) -> None:
+        account = self.service.create_account(
+            name="东北证券账户",
+            broker="东北证券",
+            market="cn",
+            base_currency="CNY",
+        )
+        content = (
+            "成交日期,证券代码,买卖标志,成交数量,成交价格,成交编号\n"
+            "2026-11-18,688347,买入,600,180.95,DB-BATCH-001\n"
+        ).encode("utf-8")
+
+        first = self.import_service.commit_trade_file(
+            account_id=account["id"],
+            broker="northeast",
+            content=content,
+            filename="东北证券成交.csv",
+        )
+        second = self.import_service.commit_trade_file(
+            account_id=account["id"],
+            broker="northeast",
+            content=content,
+            filename="东北证券成交.csv",
+        )
+
+        self.assertEqual(first["inserted_count"], 1)
+        self.assertFalse(first["batch_reused"])
+        self.assertEqual(second["duplicate_count"], 1)
+        self.assertTrue(second["batch_reused"])
+        self.assertEqual(first["batch_id"], second["batch_id"])
+
+        rows = self.import_service.repo.list_import_rows(first["batch_id"])
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0].imported_trade_id)
+        with self.db.get_session() as session:
+            batches = session.query(PortfolioImportBatch).all()
+            details = session.query(PortfolioTradeDetail).all()
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(details), 1)
+        self.assertIsNone(details[0].commission)
+        self.assertIsNone(details[0].stamp_duty)
+        self.assertFalse(details[0].fees_complete)
+        self.assertTrue(Path(batches[0].storage_path).is_file())
+        snapshot = self.service.get_portfolio_snapshot(
+            account_id=account["id"],
+            as_of=date(2026, 11, 18),
+            include_realtime=False,
+        )
+        self.assertIn("imported_trade_fees_incomplete", snapshot["limitations"])
+        journals = self.service.list_trade_journals(account_id=account["id"])
+        self.assertFalse(journals["summary"]["performance"]["available"])
+        self.assertEqual(journals["summary"]["performance"]["data_quality"], "partial")
 
     def test_import_preserves_leading_zero_symbol(self) -> None:
         csv_text = (
@@ -953,6 +1064,8 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
         self.assertEqual(import_resp.status_code, 200)
         self.assertEqual(import_resp.json()["inserted_count"], 1)
+        self.assertIsNotNone(import_resp.json()["batch_id"])
+        self.assertFalse(import_resp.json()["batch_reused"])
 
         self._save_close("600519", date(2026, 1, 2), 95.0)
         self.service.get_portfolio_snapshot(account_id=account_id, as_of=date(2026, 1, 2), cost_method="fifo")
@@ -967,6 +1080,27 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("sector_concentration", payload)
         self.assertIn("drawdown", payload)
         self.assertIn("stop_loss", payload)
+
+    def test_import_parse_endpoint_accepts_manual_mapping(self) -> None:
+        mapping = {
+            "trade_date": "交易日",
+            "symbol": "股票",
+            "side": "方向",
+            "quantity": "股数",
+            "price": "成交单价",
+        }
+        content = "交易日,股票,方向,股数,成交单价\n2026-11-18,688347,买入,600,180.95\n".encode("utf-8")
+        response = self.client.post(
+            "/api/v1/portfolio/imports/csv/parse",
+            data={"broker": "northeast", "mapping_json": json.dumps(mapping, ensure_ascii=False)},
+            files={"file": ("custom.csv", content, "text/csv")},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["missing_required_fields"], [])
+        self.assertEqual(payload["field_mapping"]["symbol"], "股票")
+        self.assertEqual(payload["records"][0]["symbol"], "688347")
 
 
 class PortfolioRiskBoardCacheTestCase(unittest.TestCase):

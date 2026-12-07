@@ -62,10 +62,25 @@ const UNCLASSIFIED_SECTOR = 'UNCLASSIFIED';
 const DEFAULT_PAGE_SIZE = 20;
 const PORTFOLIO_SIGNAL_LOOKUP_CONCURRENCY = 6;
 const FALLBACK_BROKERS: PortfolioImportBrokerItem[] = [
+  { broker: 'northeast', aliases: ['dongbei', 'dbsec', '东北证券'], displayName: '东北证券' },
   { broker: 'huatai', aliases: [], displayName: '华泰' },
   { broker: 'citic', aliases: ['zhongxin'], displayName: '中信' },
   { broker: 'cmb', aliases: ['cmbchina', 'zhaoshang'], displayName: '招商' },
 ];
+const IMPORT_FIELD_DEFINITIONS = [
+  { key: 'trade_date', label: '成交日期', required: true },
+  { key: 'symbol', label: '证券代码', required: true },
+  { key: 'side', label: '买卖方向', required: true },
+  { key: 'quantity', label: '成交数量', required: true },
+  { key: 'price', label: '成交价格', required: true },
+  { key: 'trade_time', label: '成交时间', required: false },
+  { key: 'trade_uid', label: '成交编号', required: false },
+  { key: 'commission', label: '佣金', required: false },
+  { key: 'stamp_duty', label: '印花税', required: false },
+  { key: 'transfer_fee', label: '过户费', required: false },
+  { key: 'other_fee', label: '其他费用', required: false },
+  { key: 'currency', label: '币种', required: false },
+] as const;
 
 type AccountOption = 'all' | number;
 type EventType = 'trade' | 'cash' | 'corporate';
@@ -99,6 +114,10 @@ const PORTFOLIO_LIMITATION_LABELS: Record<string, Record<PortfolioPageLanguage, 
   sector_and_risk_metrics_limited: {
     zh: '行业与风险指标覆盖有限',
     en: 'Sector and risk metrics are limited',
+  },
+  imported_trade_fees_incomplete: {
+    zh: '导入成交存在未知费用，精确已实现收益暂不可用',
+    en: 'Imported trades have unknown fees; precise realized returns are unavailable',
   },
 };
 
@@ -669,13 +688,14 @@ const PortfolioPage: React.FC = () => {
   const [reviewVerifications, setReviewVerifications] = useState<PortfolioReviewVerificationItem[]>([]);
 
   const [brokers, setBrokers] = useState<PortfolioImportBrokerItem[]>([]);
-  const [selectedBroker, setSelectedBroker] = useState('huatai');
+  const [selectedBroker, setSelectedBroker] = useState('northeast');
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvDryRun, setCsvDryRun] = useState(true);
   const [csvParsing, setCsvParsing] = useState(false);
   const [csvCommitting, setCsvCommitting] = useState(false);
   const [csvParseResult, setCsvParseResult] = useState<PortfolioImportParseResponse | null>(null);
   const [csvCommitResult, setCsvCommitResult] = useState<PortfolioImportCommitResponse | null>(null);
+  const [csvFieldMapping, setCsvFieldMapping] = useState<Record<string, string>>({});
   const [brokerLoadWarning, setBrokerLoadWarning] = useState<string | null>(null);
 
   const [eventType, setEventType] = useState<EventType>('trade');
@@ -1206,8 +1226,9 @@ const PortfolioPage: React.FC = () => {
     if (!csvFile) return;
     try {
       setCsvParsing(true);
-      const parsed = await portfolioApi.parseCsvImport(selectedBroker, csvFile);
+      const parsed = await portfolioApi.parseCsvImport(selectedBroker, csvFile, csvFieldMapping);
       setCsvParseResult(parsed);
+      setCsvFieldMapping(parsed.fieldMapping || {});
       setCsvCommitResult(null);
     } catch (err) {
       setError(getParsedApiError(err));
@@ -1225,7 +1246,13 @@ const PortfolioPage: React.FC = () => {
     try {
       setWriteWarning(null);
       setCsvCommitting(true);
-      const committed = await portfolioApi.commitCsvImport(writableAccountId, selectedBroker, csvFile, csvDryRun);
+      const committed = await portfolioApi.commitCsvImport(
+        writableAccountId,
+        selectedBroker,
+        csvFile,
+        csvDryRun,
+        csvFieldMapping,
+      );
       setCsvCommitResult(committed);
       if (!csvDryRun) {
         await refreshPortfolioData();
@@ -2117,7 +2144,12 @@ const PortfolioPage: React.FC = () => {
               />
             ) : null}
             <div className="grid grid-cols-2 gap-2">
-              <select className={PORTFOLIO_SELECT_CLASS} value={selectedBroker} onChange={(e) => setSelectedBroker(e.target.value)}>
+              <select className={PORTFOLIO_SELECT_CLASS} value={selectedBroker} onChange={(e) => {
+                setSelectedBroker(e.target.value);
+                setCsvFieldMapping({});
+                setCsvParseResult(null);
+                setCsvCommitResult(null);
+              }}>
                 {brokers.length > 0 ? (
                   brokers.map((item) => <option key={item.broker} value={item.broker}>{formatBrokerLabel(item.broker, item.displayName)}</option>)
                 ) : (
@@ -2127,9 +2159,40 @@ const PortfolioPage: React.FC = () => {
               <label className={PORTFOLIO_FILE_PICKER_CLASS}>
                 选择 CSV 或 XLSX
                 <input type="file" accept=".csv,.xlsx" className="hidden"
-                  onChange={(e) => setCsvFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
+                  onChange={(e) => {
+                    setCsvFile(e.target.files && e.target.files[0] ? e.target.files[0] : null);
+                    setCsvFieldMapping({});
+                    setCsvParseResult(null);
+                    setCsvCommitResult(null);
+                  }} />
               </label>
             </div>
+            {csvParseResult?.headers?.length ? (
+              <div className="rounded-lg border border-white/10 p-3">
+                <div className="mb-2 text-xs font-semibold text-foreground">字段映射预览</div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {IMPORT_FIELD_DEFINITIONS.map((field) => (
+                    <label key={field.key} className="text-xs text-secondary">
+                      {field.label}{field.required ? ' *' : ''}
+                      <select
+                        className={`${PORTFOLIO_SELECT_CLASS} mt-1`}
+                        value={csvFieldMapping[field.key] || ''}
+                        onChange={(event) => setCsvFieldMapping((current) => ({
+                          ...current,
+                          [field.key]: event.target.value,
+                        }))}
+                      >
+                        <option value="">未映射</option>
+                        {csvParseResult.headers?.map((header) => (
+                          <option key={`${field.key}-${header}`} value={header}>{header}</option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-secondary">修改映射后请重新解析；带 * 的字段必须完整。</p>
+              </div>
+            ) : null}
             <div className="flex items-center gap-2 text-xs text-secondary">
               <input id="csv-dry-run" type="checkbox" checked={csvDryRun} onChange={(e) => setCsvDryRun(e.target.checked)} />
               <label htmlFor="csv-dry-run">仅预演（不写入）</label>
@@ -2139,7 +2202,14 @@ const PortfolioPage: React.FC = () => {
                 {csvParsing ? '解析中...' : '解析文件'}
               </button>
               <button type="button" className="btn-secondary flex-1"
-                disabled={!csvFile || !writableAccountId || csvCommitting} onClick={() => void handleCommitCsv()}>
+                disabled={
+                  !csvFile
+                  || !writableAccountId
+                  || !csvParseResult
+                  || Boolean(csvParseResult.missingRequiredFields?.length)
+                  || csvCommitting
+                }
+                onClick={() => void handleCommitCsv()}>
                 {csvCommitting ? '提交中...' : '提交导入'}
               </button>
             </div>
@@ -2147,15 +2217,43 @@ const PortfolioPage: React.FC = () => {
               <InlineAlert
                 variant={getCsvParseVariant(csvParseResult)}
                 title="成交解析结果"
-                message={`有效 ${csvParseResult.recordCount} 条，跳过 ${csvParseResult.skippedCount} 条，错误 ${csvParseResult.errorCount} 条。`}
+                message={`有效 ${csvParseResult.recordCount} 条，跳过 ${csvParseResult.skippedCount} 条，错误 ${csvParseResult.errorCount} 条。${csvParseResult.missingRequiredFields?.length ? ` 缺少映射：${csvParseResult.missingRequiredFields.join('、')}。` : ''}`}
                 className="rounded-lg px-3 py-2 text-xs shadow-none"
               />
+            ) : null}
+            {csvParseResult?.records?.length ? (
+              <div className="overflow-x-auto rounded-lg border border-white/10">
+                <table className="min-w-[620px] w-full text-xs">
+                  <thead className="border-b border-white/10 text-secondary">
+                    <tr>
+                      <th className="p-2 text-left">日期</th>
+                      <th className="p-2 text-left">代码</th>
+                      <th className="p-2 text-left">方向</th>
+                      <th className="p-2 text-right">数量</th>
+                      <th className="p-2 text-right">价格</th>
+                      <th className="p-2 text-right">费用状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {csvParseResult.records.slice(0, 5).map((record, index) => (
+                      <tr key={`${record.tradeUid || record.symbol}-${record.tradeDate}-${index}`} className="border-b border-white/5">
+                        <td className="p-2">{record.tradeDate}</td>
+                        <td className="p-2 font-mono">{record.symbol}</td>
+                        <td className="p-2">{record.side === 'buy' ? '买入' : '卖出'}</td>
+                        <td className="p-2 text-right">{record.quantity}</td>
+                        <td className="p-2 text-right">{record.price}</td>
+                        <td className="p-2 text-right">{record.feesComplete ? '完整' : '费用待核验'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             ) : null}
             {csvCommitResult ? (
               <InlineAlert
                 variant={getCsvCommitVariant(csvCommitResult, csvDryRun)}
                 title={csvDryRun ? 'CSV 预演结果' : 'CSV 提交结果'}
-                message={`${csvDryRun ? '预演检查' : '实际写入'}：写入 ${csvCommitResult.insertedCount} 条，重复 ${csvCommitResult.duplicateCount} 条，失败 ${csvCommitResult.failedCount} 条。`}
+                message={`${csvDryRun ? '预演检查' : '实际写入'}：写入 ${csvCommitResult.insertedCount} 条，重复 ${csvCommitResult.duplicateCount} 条，失败 ${csvCommitResult.failedCount} 条。${csvCommitResult.batchReused ? ' 已复用同一文件批次。' : ''}`}
                 className="rounded-lg px-3 py-2 text-xs shadow-none"
               />
             ) : null}

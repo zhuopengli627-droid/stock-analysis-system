@@ -21,12 +21,15 @@ from src.storage import (
     PortfolioCorporateAction,
     PortfolioDailySnapshot,
     PortfolioFxRate,
+    PortfolioImportBatch,
+    PortfolioImportRow,
     PortfolioPosition,
     PortfolioPositionLot,
     PortfolioReview,
     PortfolioReviewVerification,
     PortfolioStrategyProfile,
     PortfolioTrade,
+    PortfolioTradeDetail,
     PortfolioTradeJournal,
     StockDaily,
 )
@@ -593,6 +596,142 @@ class PortfolioRepository:
             ) from exc
         session.refresh(row)
         return row
+
+    def add_trade_detail_in_session(
+        self,
+        *,
+        session: Any,
+        trade_id: int,
+        fields: Dict[str, Any],
+    ) -> PortfolioTradeDetail:
+        row = PortfolioTradeDetail(trade_id=trade_id, **fields)
+        session.add(row)
+        session.flush()
+        session.refresh(row)
+        return row
+
+    def mark_import_row_imported_in_session(
+        self,
+        *,
+        session: Any,
+        import_row_id: int,
+        trade_id: int,
+    ) -> None:
+        row = session.get(PortfolioImportRow, import_row_id)
+        if row is None:
+            raise ValueError(f"Portfolio import row not found: {import_row_id}")
+        row.imported_trade_id = trade_id
+        row.verification_status = "HISTORICAL_RECORD"
+        session.flush()
+
+    # ------------------------------------------------------------------
+    # Broker import provenance
+    # ------------------------------------------------------------------
+    def get_or_create_import_batch(
+        self,
+        *,
+        account_id: int,
+        broker: str,
+        import_type: str,
+        original_filename: str,
+        file_sha256: str,
+        storage_path: str,
+        source: str,
+        mapping_json: Optional[str],
+    ) -> Tuple[PortfolioImportBatch, bool]:
+        with self.portfolio_write_session() as session:
+            existing = session.execute(
+                select(PortfolioImportBatch).where(
+                    and_(
+                        PortfolioImportBatch.account_id == account_id,
+                        PortfolioImportBatch.broker == broker,
+                        PortfolioImportBatch.file_sha256 == file_sha256,
+                        PortfolioImportBatch.import_type == import_type,
+                    )
+                ).limit(1)
+            ).scalar_one_or_none()
+            if existing is not None:
+                session.expunge(existing)
+                return existing, False
+
+            row = PortfolioImportBatch(
+                account_id=account_id,
+                broker=broker,
+                import_type=import_type,
+                original_filename=original_filename,
+                file_sha256=file_sha256,
+                storage_path=storage_path,
+                source=source,
+                status="parsed",
+                mapping_json=mapping_json,
+            )
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            session.expunge(row)
+            return row, True
+
+    def add_import_rows(self, *, batch_id: int, rows: List[Dict[str, Any]]) -> List[PortfolioImportRow]:
+        with self.portfolio_write_session() as session:
+            existing_count = session.execute(
+                select(func.count(PortfolioImportRow.id)).where(PortfolioImportRow.batch_id == batch_id)
+            ).scalar_one()
+            if int(existing_count or 0) > 0:
+                return []
+
+            created: List[PortfolioImportRow] = []
+            for item in rows:
+                row = PortfolioImportRow(batch_id=batch_id, **item)
+                session.add(row)
+                created.append(row)
+            session.flush()
+            for row in created:
+                session.refresh(row)
+                session.expunge(row)
+            return created
+
+    def update_import_batch_status(
+        self,
+        *,
+        batch_id: int,
+        status: str,
+        validation_summary_json: str,
+    ) -> None:
+        with self.portfolio_write_session() as session:
+            row = session.get(PortfolioImportBatch, batch_id)
+            if row is None:
+                raise ValueError(f"Portfolio import batch not found: {batch_id}")
+            row.status = status
+            row.validation_summary_json = validation_summary_json
+            row.updated_at = datetime.now()
+            session.flush()
+
+    def list_import_rows(self, batch_id: int) -> List[PortfolioImportRow]:
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(PortfolioImportRow)
+                .where(PortfolioImportRow.batch_id == batch_id)
+                .order_by(PortfolioImportRow.row_number.asc())
+            ).scalars().all()
+            for row in rows:
+                session.expunge(row)
+            return list(rows)
+
+    def has_incomplete_imported_trade_fees(self, *, account_id: int, as_of: date) -> bool:
+        with self.db.get_session() as session:
+            row = session.execute(
+                select(PortfolioTradeDetail.id)
+                .join(PortfolioTrade, PortfolioTrade.id == PortfolioTradeDetail.trade_id)
+                .where(
+                    and_(
+                        PortfolioTrade.account_id == account_id,
+                        PortfolioTrade.trade_date <= as_of,
+                        PortfolioTradeDetail.fees_complete.is_(False),
+                    )
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            return row is not None
 
     def add_cash_ledger_in_session(
         self,

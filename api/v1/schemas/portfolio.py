@@ -382,12 +382,20 @@ class PortfolioReviewVerificationListResponse(BaseModel):
 
 class PortfolioImportTradeItem(BaseModel):
     trade_date: str
+    trade_time: Optional[str] = None
     symbol: str
     side: Literal["buy", "sell"]
     quantity: float
     price: float
     fee: float
     tax: float
+    gross_amount: Optional[float] = None
+    commission: Optional[float] = None
+    stamp_duty: Optional[float] = None
+    transfer_fee: Optional[float] = None
+    other_fee: Optional[float] = None
+    net_cash_flow: Optional[float] = None
+    fees_complete: bool = False
     trade_uid: Optional[str] = None
     dedup_hash: str
     currency: Optional[str] = None
@@ -395,6 +403,9 @@ class PortfolioImportTradeItem(BaseModel):
 
 class PortfolioImportParseResponse(BaseModel):
     broker: str
+    headers: List[str] = Field(default_factory=list)
+    field_mapping: Dict[str, str] = Field(default_factory=dict)
+    missing_required_fields: List[str] = Field(default_factory=list)
     record_count: int
     skipped_count: int
     error_count: int
@@ -409,6 +420,9 @@ class PortfolioImportCommitResponse(BaseModel):
     duplicate_count: int
     failed_count: int
     dry_run: bool
+    batch_id: Optional[int] = None
+    file_sha256: Optional[str] = None
+    batch_reused: bool = False
     errors: List[str] = Field(default_factory=list)
 
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date
 from typing import Optional
@@ -84,6 +85,18 @@ def _serialize_import_record(item: dict) -> PortfolioImportTradeItem:
     else:
         payload["trade_date"] = str(trade_date)
     return PortfolioImportTradeItem(**payload)
+
+
+def _parse_import_mapping(value: Optional[str]) -> dict[str, str]:
+    if not (value or "").strip():
+        return {}
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError("mapping_json must be valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("mapping_json must be a JSON object")
+    return {str(key): str(item) for key, item in payload.items() if item is not None}
 
 
 @router.post(
@@ -824,15 +837,24 @@ def _resolve_position_analysis_context(
     summary="Parse broker CSV or XLSX into normalized trade records",
 )
 def parse_csv_import(
-    broker: str = Form(..., description="Broker id: huatai/citic/cmb"),
+    broker: str = Form(..., description="Broker id: northeast/huatai/citic/cmb"),
+    mapping_json: Optional[str] = Form(None, description="Optional canonical-field to source-column mapping"),
     file: UploadFile = File(...),
 ) -> PortfolioImportParseResponse:
     importer = PortfolioImportService()
     try:
         content = file.file.read()
-        parsed = importer.parse_trade_file(broker=broker, content=content, filename=file.filename or "")
+        parsed = importer.parse_trade_file(
+            broker=broker,
+            content=content,
+            filename=file.filename or "",
+            column_mapping=_parse_import_mapping(mapping_json),
+        )
         return PortfolioImportParseResponse(
             broker=parsed["broker"],
+            headers=list(parsed.get("headers", [])),
+            field_mapping=dict(parsed.get("field_mapping", {})),
+            missing_required_fields=list(parsed.get("missing_required_fields", [])),
             record_count=parsed["record_count"],
             skipped_count=parsed["skipped_count"],
             error_count=parsed["error_count"],
@@ -867,18 +889,20 @@ def list_csv_brokers() -> PortfolioImportBrokerListResponse:
 )
 def commit_csv_import(
     account_id: int = Form(...),
-    broker: str = Form(..., description="Broker id: huatai/citic/cmb"),
+    broker: str = Form(..., description="Broker id: northeast/huatai/citic/cmb"),
+    mapping_json: Optional[str] = Form(None, description="Optional canonical-field to source-column mapping"),
     dry_run: bool = Form(False),
     file: UploadFile = File(...),
 ) -> PortfolioImportCommitResponse:
     importer = PortfolioImportService()
     try:
         content = file.file.read()
-        parsed = importer.parse_trade_file(broker=broker, content=content, filename=file.filename or "")
-        result = importer.commit_trade_records(
+        result = importer.commit_trade_file(
             account_id=account_id,
-            broker=parsed["broker"],
-            records=list(parsed.get("records", [])),
+            broker=broker,
+            content=content,
+            filename=file.filename or "",
+            column_mapping=_parse_import_mapping(mapping_json),
             dry_run=dry_run,
         )
         return PortfolioImportCommitResponse(**result)
